@@ -1,6 +1,6 @@
 # TechControl Hub — Kafka community
 
-Public Kafka dashboard stack. Pull images from GHCR and run with one Compose file. No source checkout required.
+Public Kafka dashboard stack. One Compose file starts **local Kafka**, Postgres, APIs, and the UI.
 
 ## Run
 
@@ -10,12 +10,11 @@ cd kafka-community
 docker compose up -d
 ```
 
-Or download only `docker-compose.yml` and run it.
-
 Open **http://127.0.0.1:18777**
 
-1. Unlock APIs with `ADMIN_PASSWORD` (default `changeme`).
-2. Add a connection with bootstrap servers **`kafka:9092`** (the demo broker in this stack).
+- Unlock APIs with `ADMIN_PASSWORD` (default `changeme`).
+- Connection **local-kafka** is created automatically (`kafka:9092` inside Docker).
+- Host clients can use bootstrap **`localhost:9092`**.
 
 Stop:
 
@@ -23,9 +22,20 @@ Stop:
 docker compose down
 ```
 
-## Images
+## What starts
 
-These packages are published from this public repo. Anyone can pull them without `docker login`.
+| Service | Role |
+|---------|------|
+| `kafka` | Local KRaft broker (Apache Kafka 3.9.1) |
+| `kafka-init` | Creates `orders`, `payments`, `audit.events` and sample messages |
+| `postgres` | Stores dashboard Kafka connections |
+| `kafka-config-manager-service` | Connection API |
+| `kafka-manager-service` | Cluster operations API |
+| `connection-init` | Registers the `local-kafka` connection |
+| `messaging-bff` | UI BFF |
+| `kafka-dashboard` | Web UI on port 18777 |
+
+## Images
 
 | Service | Image |
 |---------|--------|
@@ -33,7 +43,7 @@ These packages are published from this public repo. Anyone can pull them without
 | Messaging BFF | `ghcr.io/techcontrolhub/kafka-community/messaging-bff:community` |
 | Kafka manager | `ghcr.io/techcontrolhub/kafka-community/kafka-manager:community` |
 | Kafka config manager | `ghcr.io/techcontrolhub/kafka-community/kafka-config-manager:community` |
-| Demo broker | `apache/kafka:3.9.1` |
+| Local Kafka | `apache/kafka:3.9.1` |
 | Postgres | `postgres:16-alpine` |
 
 Optional env overrides: copy `.env.example` to `.env`.

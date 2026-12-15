@@ -1,11 +1,11 @@
-# TechControl Hub — Kafka community (UI + backend)
-# Public images. No source checkout. No docker login required.
+# TechControl Hub — Kafka community (UI + local Kafka + backends)
 #
 #   docker compose up -d
 #
-# UI:  http://127.0.0.1:18777
+# UI:     http://127.0.0.1:18777
+# Kafka:  localhost:9092  (from the host)  /  kafka:9092  (from containers)
 # Unlock APIs with ADMIN_PASSWORD (default: changeme)
-# Add a Kafka connection with bootstrap servers: kafka:9092
+# A "local-kafka" connection is created automatically.
 #
 # Optional overrides via environment or a .env next to this file:
 #   ADMIN_PASSWORD, POSTGRES_PASSWORD, WEB_HTTP_PORT, KAFKA_HOST_PORT
@@ -34,7 +34,6 @@ services:
     networks: [kafka-community]
     restart: unless-stopped
 
-  # Writes init scripts into a shared volume (no local SQL files needed).
   postgres-init-files:
     image: busybox:1.36
     environment:
@@ -68,9 +67,11 @@ services:
 
   kafka:
     image: apache/kafka:3.9.1
+    hostname: kafka
     ports:
       - "${KAFKA_HOST_PORT:-9092}:19092"
     environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:19092
@@ -84,71 +85,148 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null"]
       interval: 10s
       timeout: 10s
-      retries: 12
-      start_period: 20s
+      retries: 18
+      start_period: 30s
     networks: [kafka-community]
     restart: unless-stopped
 
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        BOOTSTRAP=kafka:9092
+        echo "Creating sample topics on $$BOOTSTRAP"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server $$BOOTSTRAP --create --if-not-exists --topic orders --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server $$BOOTSTRAP --create --if-not-exists --topic payments --partitions 2 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server $$BOOTSTRAP --create --if-not-exists --topic audit.events --partitions 1 --replication-factor 1
+        echo 'sample-order|{"id":1001,"status":"CREATED","amount":42.50}' | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server $$BOOTSTRAP --topic orders --property parse.key=true --property key.separator=|
+        echo 'sample-pay|{"orderId":1001,"method":"CARD","ok":true}' | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server $$BOOTSTRAP --topic payments --property parse.key=true --property key.separator=|
+        echo "Sample topics ready:"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server $$BOOTSTRAP --list
+    networks: [kafka-community]
+
   kafka-config-manager-service:
     image: ghcr.io/techcontrolhub/kafka-community/kafka-config-manager:community
-    pull_policy: always
+    pull_policy: missing
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       SERVER_ADDRESS: 0.0.0.0
+      PORT: 18666
       DB_URL: jdbc:postgresql://postgres:5432/kafka_config
       DB_USERNAME: kafka_config
       DB_PASSWORD: ${KAFKA_CONFIG_DB_PASSWORD:-changeme}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-changeme}
       CONNECTION_SECRET_KEY: ${CONNECTION_SECRET_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/18666' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
     networks: [kafka-community]
     restart: unless-stopped
 
   kafka-manager-service:
     image: ghcr.io/techcontrolhub/kafka-community/kafka-manager:community
-    pull_policy: always
+    pull_policy: missing
     depends_on:
       postgres:
         condition: service_healthy
       kafka-config-manager-service:
-        condition: service_started
+        condition: service_healthy
       kafka:
         condition: service_healthy
     environment:
       SERVER_ADDRESS: 0.0.0.0
+      PORT: 18443
       DB_URL: jdbc:postgresql://postgres:5432/kafka_config
       DB_USERNAME: kafka_manager_reader
       DB_PASSWORD: ${KAFKA_MANAGER_READER_PASSWORD:-changeme}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-changeme}
       CONNECTION_SECRET_KEY: ${CONNECTION_SECRET_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/18443' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
     networks: [kafka-community]
     restart: unless-stopped
 
+  connection-init:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      kafka-config-manager-service:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-changeme}
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        API=http://kafka-config-manager-service:18666
+        echo "Registering local-kafka connection"
+        LIST="$$(curl -sf -H "X-Admin-Password: $$ADMIN_PASSWORD" "$$API/api/v1/connections" || echo '[]')"
+        case "$$LIST" in
+          *'"name":"local-kafka"'*) echo "local-kafka already exists"; exit 0 ;;
+        esac
+        curl -sf -X POST "$$API/api/v1/connections" \
+          -H "X-Admin-Password: $$ADMIN_PASSWORD" \
+          -H "Content-Type: application/json" \
+          -d '{"name":"local-kafka","description":"Local broker from docker compose","bootstrapServers":"kafka:9092","securityProtocol":"PLAINTEXT"}'
+        echo
+        echo "local-kafka connection created (bootstrap kafka:9092)"
+    networks: [kafka-community]
+
   messaging-bff:
     image: ghcr.io/techcontrolhub/kafka-community/messaging-bff:community
-    pull_policy: always
+    pull_policy: missing
     depends_on:
-      - kafka-manager-service
-      - kafka-config-manager-service
+      kafka-manager-service:
+        condition: service_healthy
+      kafka-config-manager-service:
+        condition: service_healthy
     environment:
       SERVER_ADDRESS: 0.0.0.0
+      PORT: 18555
       KAFKA_MANAGEMENT_BASE_URL: http://kafka-manager-service:18443
       KAFKA_CONFIG_MANAGER_BASE_URL: http://kafka-config-manager-service:18666
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/18555' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
     networks: [kafka-community]
     restart: unless-stopped
 
   kafka-dashboard:
     image: ghcr.io/techcontrolhub/kafka-community/tch-kafka-dashboard:community
-    pull_policy: always
+    pull_policy: missing
     depends_on:
-      - messaging-bff
+      messaging-bff:
+        condition: service_healthy
+      connection-init:
+        condition: service_completed_successfully
     ports:
       - "${WEB_HTTP_PORT:-18777}:18777"
     networks: [kafka-community]
