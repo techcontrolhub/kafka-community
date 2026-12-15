@@ -1,0 +1,163 @@
+# TechControl Hub — Kafka community (UI + backend)
+# Public images. No source checkout. No docker login required.
+#
+#   docker compose up -d
+#
+# UI:  http://127.0.0.1:18777
+# Unlock APIs with ADMIN_PASSWORD (default: changeme)
+# Add a Kafka connection with bootstrap servers: kafka:9092
+#
+# Optional overrides via environment or a .env next to this file:
+#   ADMIN_PASSWORD, POSTGRES_PASSWORD, WEB_HTTP_PORT, KAFKA_HOST_PORT
+
+name: tch-kafka-community
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      KAFKA_CONFIG_DB_PASSWORD: ${KAFKA_CONFIG_DB_PASSWORD:-changeme}
+      KAFKA_MANAGER_READER_PASSWORD: ${KAFKA_MANAGER_READER_PASSWORD:-changeme}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - postgres-init:/docker-entrypoint-initdb.d:ro
+    depends_on:
+      postgres-init-files:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d kafka_config"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [kafka-community]
+    restart: unless-stopped
+
+  # Writes init scripts into a shared volume (no local SQL files needed).
+  postgres-init-files:
+    image: busybox:1.36
+    environment:
+      KAFKA_CONFIG_DB_PASSWORD: ${KAFKA_CONFIG_DB_PASSWORD:-changeme}
+      KAFKA_MANAGER_READER_PASSWORD: ${KAFKA_MANAGER_READER_PASSWORD:-changeme}
+    volumes:
+      - postgres-init:/out
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        cat > /out/10-kafka-config.sh <<EOF
+        #!/bin/sh
+        set -eu
+        psql -v ON_ERROR_STOP=1 --username "\$$POSTGRES_USER" --dbname postgres <<SQL
+        CREATE ROLE kafka_config LOGIN PASSWORD '$$KAFKA_CONFIG_DB_PASSWORD';
+        CREATE ROLE kafka_manager_reader LOGIN PASSWORD '$$KAFKA_MANAGER_READER_PASSWORD';
+        CREATE DATABASE kafka_config OWNER kafka_config;
+        SQL
+        psql -v ON_ERROR_STOP=1 --username "\$$POSTGRES_USER" --dbname kafka_config <<SQL
+        REVOKE ALL ON SCHEMA public FROM PUBLIC;
+        GRANT ALL ON SCHEMA public TO kafka_config;
+        GRANT USAGE ON SCHEMA public TO kafka_manager_reader;
+        ALTER DEFAULT PRIVILEGES FOR ROLE kafka_config IN SCHEMA public
+          GRANT SELECT ON TABLES TO kafka_manager_reader;
+        SQL
+        EOF
+        chmod +x /out/10-kafka-config.sh
+    networks: [kafka-community]
+    restart: "no"
+
+  kafka:
+    image: apache/kafka:3.9.1
+    ports:
+      - "${KAFKA_HOST_PORT:-9092}:19092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:19092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:${KAFKA_HOST_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    networks: [kafka-community]
+    restart: unless-stopped
+
+  kafka-config-manager-service:
+    image: ghcr.io/techcontrolhub/kafka-community/kafka-config-manager:community
+    pull_policy: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      DB_URL: jdbc:postgresql://postgres:5432/kafka_config
+      DB_USERNAME: kafka_config
+      DB_PASSWORD: ${KAFKA_CONFIG_DB_PASSWORD:-changeme}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-changeme}
+      CONNECTION_SECRET_KEY: ${CONNECTION_SECRET_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    networks: [kafka-community]
+    restart: unless-stopped
+
+  kafka-manager-service:
+    image: ghcr.io/techcontrolhub/kafka-community/kafka-manager:community
+    pull_policy: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-config-manager-service:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      DB_URL: jdbc:postgresql://postgres:5432/kafka_config
+      DB_USERNAME: kafka_manager_reader
+      DB_PASSWORD: ${KAFKA_MANAGER_READER_PASSWORD:-changeme}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-changeme}
+      CONNECTION_SECRET_KEY: ${CONNECTION_SECRET_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+    networks: [kafka-community]
+    restart: unless-stopped
+
+  messaging-bff:
+    image: ghcr.io/techcontrolhub/kafka-community/messaging-bff:community
+    pull_policy: always
+    depends_on:
+      - kafka-manager-service
+      - kafka-config-manager-service
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      KAFKA_MANAGEMENT_BASE_URL: http://kafka-manager-service:18443
+      KAFKA_CONFIG_MANAGER_BASE_URL: http://kafka-config-manager-service:18666
+    networks: [kafka-community]
+    restart: unless-stopped
+
+  kafka-dashboard:
+    image: ghcr.io/techcontrolhub/kafka-community/tch-kafka-dashboard:community
+    pull_policy: always
+    depends_on:
+      - messaging-bff
+    ports:
+      - "${WEB_HTTP_PORT:-18777}:18777"
+    networks: [kafka-community]
+    restart: unless-stopped
+
+networks:
+  kafka-community:
+
+volumes:
+  postgres-data:
+  kafka-data:
+  postgres-init:
